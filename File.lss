@@ -1,0 +1,319 @@
+%REM
+	Sub CreateAndUpdateVisitDocInGigsDb
+	Description: Comments for Sub
+%END REM
+Sub CreateAndUpdateVisitDocInGigsDb(visitDoc As NotesDocument, profileDoc As NotesDocument, extraParameter As String)
+	On Error GoTo e
+	MsgBox "inside-CreateAndUpdateVisitDocInGigsDb"
+	Dim s As New NotesSession
+	Dim gigsDb As NotesDatabase
+	Dim gigsDoc As NotesDocument
+	
+	If profileDoc Is Nothing Then
+		Set gigsDb = s.GetDatabase(visitDoc.Parentdatabase.Server, "Messiah/gigs.nsf", False)
+	ElseIf profileDoc.MSCName(0)="Jancyn" Then
+		Set gigsDb = s.GetDatabase(visitDoc.Parentdatabase.Server, "Jancyn/gigs.nsf", False)
+	Else
+		Set gigsDb = s.GetDatabase(visitDoc.Parentdatabase.Server, "Messiah/gigs.nsf", False)
+	End If
+	
+	MsgBox gigsDb.Server
+	MsgBox gigsDb.Size
+	MsgBox visitDoc.Universalid
+	Set gigsDoc = tryToGetDocumentByUNID(gigsDb,visitDoc.Universalid)
+	MsgBox "after unid get"
+
+    If CStr(visitDoc.PubFlag(0)) <> "1" Then
+       If Not gigsDoc Is Nothing And gigsDoc.PubFlag(0) <> "1" Then
+       'No action needed
+       Else
+        gigsDoc.ProcessStatus = "Open"
+        gigsDoc.OperationType ="Remove"
+        Call gigsDoc.Save(True, False)
+        End If
+        Exit Sub
+    End If
+
+	'Check whether the document already exists in gigsDb. if not, create a new document
+	If gigsDoc Is Nothing Then
+		MsgBox "inside-create document"
+		Set gigsDoc = gigsDb.Createdocument
+		gigsDoc.Form = "GigSpot API Queue"
+		gigsDoc.UniversalID = visitDoc.UniversalID
+
+		Call CopyVisitFieldsForGigsAPI(visitDoc, gigsDoc, profileDoc, True)
+
+	Else
+		MsgBox "inside-create document else"
+		'Update existing document in gigsDb
+		Call CopyVisitFieldsForGigsAPI(visitDoc, gigsDoc, profileDoc, False)
+		'Call gigsDoc.Save(True, False)
+	End If
+
+	Exit Sub
+e:
+	MsgBox "MessiahBaseFunctions::CreateAndUpdateVisitDocInGigsDb - Error: " & Error & " Error line no:" & Erl
+	Exit Sub
+End Sub
+'Mark  last parameter as optional
+Sub CopyVisitFieldsForGigsAPI(sourceDoc As NotesDocument, targetDoc As NotesDocument, profileDoc As NotesDocument, isNewDoc As Boolean)
+
+    Dim fieldValue As Variant
+    
+    'List of fields to copy from sourceDoc to targetDoc
+    Dim fieldsToCopy As Variant
+    fieldsToCopy = Evaluate(|@Text(@Explode("ProjectID,ProjectName,I_Title,Category,Type,M_Title,SchedStartDate,SchedEndDate,I_Price,Status,PUBFLAG,L_Key,L_CountryCode,L_Name,L_Address,L_City,L_State,L_Zip"; ","))|)
+    
+    %rem
+    ForAll fieldName In fieldsToCopy
+        fieldValue = sourceDoc.GetItemValue(fieldName)
+        If Not IsEmpty(fieldValue) Then
+            targetDoc.ReplaceItemValue fieldName, fieldValue
+        End If
+    End ForAll
+    %endrem
+    
+	Dim existingValue As Variant
+    Dim isCopied As Boolean
+	isCopied = False
+	ForAll fieldName In fieldsToCopy
+		fieldValue = sourceDoc.GetItemValue(fieldName)(0)
+			existingValue = targetDoc.GetItemValue(fieldName)(0)
+			If existingValue <> fieldValue Then
+				isCopied = True
+				targetDoc.ReplaceItemValue fieldName, fieldValue
+			End If
+	End ForAll
+	
+	If isCopied = False Then Exit Sub
+
+    If isNewDoc Then
+        targetDoc.ProcessStatus = "Open"
+        targetDoc.OperationType ="Add"
+    Else
+        targetDoc.ProcessStatus = "Open"
+        targetDoc.OperationType ="Update"
+    End If
+    'Construct Location string
+
+    Dim locationString As String
+    locationString = "(" + sourceDoc.GetItemValue("L_Key")(0) + ") " + sourceDoc.GetItemValue("L_Name")(0) + Chr(10) + _
+                     sourceDoc.GetItemValue("L_Address")(0) + Chr(10) + _
+                     sourceDoc.GetItemValue("L_City")(0) + " " + sourceDoc.GetItemValue("L_State")(0) + " " + sourceDoc.GetItemValue("L_Zip")(0)
+
+    targetDoc.ReplaceItemValue "Location", locationString
+
+    'Copy additional fields from profiledoc
+    If Not profileDoc Is Nothing Then
+        Dim profileFieldsToCopy As Variant
+        profileFieldsToCopy = Evaluate(|@Text(@Explode("MSCName,MSCOrgName,ProjectName,ProjectDirectory"; ","))|)
+        
+        ForAll fieldName In profileFieldsToCopy
+            fieldValue = profileDoc.GetItemValue(fieldName)
+            If Not IsEmpty(fieldValue) Then
+                targetDoc.ReplaceItemValue fieldName, fieldValue
+            End If
+        End ForAll
+    End If
+    
+	Call targetDoc.Save(True, False)
+End Sub
+'Need to write code in Agent Intialize to get current seelcted document collecton from view and iterate each
+Use "GigSpotAPIFunctions"
+Sub Initialize
+	Dim session As New NotesSession
+	Dim db As NotesDatabase
+	Dim view As notesview
+	Dim tmpGigSpotAPIFolder As String
+	Dim tmpFileDir As String
+	dim tmpFolderPath As String
+	Set db = session.CurrentDatabase
+	Dim doc As NotesDocument
+	Set view = db.GetView("API Requests")
+	Set doc = view.GetFirstDocument
+	tmpFileDir = MESSIAH_TEMP_DIR$
+	While Not doc Is Nothing
+		MsgBox doc.Universalid
+		tmpGigSpotAPIFolder="tmpGigspotFolder" + "_" + getAntiCachingRandomNumberString
+		tmpFolderPath = tmpFileDir + tmpGigSpotAPIFolder
+		MkDir tmpFolderPath
+		'Process each document
+		Call ProcessDocForGigsAPI(doc, tmpFolderPath)
+		Set doc = view.GetNextDocument(doc)
+	Wend
+	'Cleanup temporary folder'
+	If (Dir$(tmpFolderPath) <> "") Then messiahKill(tmpFolderPath)
+End Sub
+
+'This file will use like colab file eherew we give prompt and ai will generate code
+
+'Need to create function called ProcessDocForGigsAPI. Step is, we need to create json string with field names and values from document
+'and construct as a Json and write into temporary file. next using curl we need to call the api to post the data to gigs system and from the response we need to update
+'back the document with status and response message.'
+Function ProcessDocForGigsAPI(doc As NotesDocument, tmpFolderPath As String) As Boolean
+	On Error GoTo e
+
+	doc.ReplaceItemValue "ProcessStatus", "InProgress"
+	Call doc.Save(True, False)
+
+	Dim jsonString As String
+	Dim tempFilePath As String
+	Dim curlCommand As String
+	Dim response As String
+	Dim statusCode As Integer
+	Dim tmpPDFFolder As String
+	Dim tmpFileDir As String
+	Dim tmpInputFilePathname As String
+	Dim st As NotesStream
+	Dim tmpOutputFilePathname As String
+	
+	if doc.HasItem("OperationType") And doc.GetItemValue("OperationType")(0) = "Remove" Then
+     jsonString = "{"
+	 jsonString = jsonString + """JobUUID"": """ + doc.GetItemValue("GigsAPIJobUUID")(0) + """"
+	 jsonString = jsonString + "}"
+	else
+	'RedirectURL construct. Ex:- https://shopper-dev.enuntio.com/018EAE/Visits.nsf/ShopperVisitDisp/247A8A1D57C4A74285258D2500580729?OpenDocument
+	Dim RedirectURL As String
+	RedirectURL = "https://shopper-dev.enuntio.com/" + doc.ProjectDirectory(0) + "/Visits.nsf/ShopperVisitDisp/" + doc.UniversalID + "?OpenDocument"
+	
+	Dim TodayDt As NotesDateTime
+	Dim expirationDate As NotesDateTime
+	Dim formattedDate As String
+
+	' Get today's date
+	Set TodayDt = New NotesDateTime(Now)
+
+	' Add 30 days to today's date
+	Call TodayDt.AdjustDay(30)
+
+	' Format the date as "yyyy-mm-dd"
+	formattedDate = Format$(TodayDt.DateOnly, "yyyy-mm-dd")
+	
+	'Construct JSON string from document fields
+	'We need to construct StartDateTime, EndDateTime yyyy-MM-dd as per gigs api requirement and Compensation as number without $ sign. Compensation need to be number not string
+	jsonString = "{"
+	jsonString = jsonString + """IndustryType"": """ + "TransportTourismAndLeisure" + ""","
+	jsonString = jsonString + """Subdivision"": """ + "US_OH" + ""","
+	jsonString = jsonString + """JobID"": """ + doc.UniversalID + ""","
+	jsonString = jsonString + """Summary"": """ + "Job for " + doc.GetItemValue("M_Title")(0) + ""","
+	jsonString = jsonString + """ExpirationDate"": """ + formattedDate + ""","
+	jsonString = jsonString + """RedirectURL"": """ + RedirectURL + ""","
+	jsonString = jsonString + """Compensation"": " + CStr(10) + ","
+	jsonString = jsonString + """Reimbursement"": " + CStr(10) + ","
+	jsonString = jsonString + """LogoURL"": """ + "https://LogoURL.example.com" + ""","
+	jsonString = jsonString + """JobType"": """ + "MysteryShopInPerson" + ""","
+	jsonString = jsonString + """ClientID"": """ + doc.GetItemValue("ProjectID")(0) + ""","
+	jsonString = jsonString + """ClientName"": """ + doc.GetItemValue("ProjectName")(0) + ""","
+	jsonString = jsonString + """Title"": """ + doc.GetItemValue("M_Title")(0) + ""","
+	jsonString = jsonString + """LocationID"": """ + doc.GetItemValue("L_Key")(0) + ""","
+	jsonString = jsonString + """Country"": """ + doc.GetItemValue("L_CountryCode")(0) + ""","
+	'jsonString = jsonString + """Subdivision"": """ + doc.GetItemValue("L_State")(0) + ""","
+	jsonString = jsonString + """Address"": """ + doc.GetItemValue("L_Address")(0) + ""","
+	jsonString = jsonString + """PostalCode"": """ + doc.GetItemValue("L_Zip")(0) + ""","
+	jsonString = jsonString + """City"": """ + doc.GetItemValue("L_City")(0) + ""","
+	jsonString = jsonString + """StartDateTime"": """ + Format(doc.GetItemValue("SchedStartDate")(0), "yyyy-mm-dd") + ""","
+	jsonString = jsonString + """EndDateTime"": """ + Format(doc.GetItemValue("SchedEndDate")(0), "yyyy-mm-dd") + ""","
+	'jsonString = jsonString + """Compensation"": " + CStr(CDbl(Replace(doc.GetItemValue("I_Price")(0), "$", ""))) + ","
+	jsonString = jsonString + """Currency"": """ + "USD" + """" 
+	jsonString = jsonString + "}"
+
+    End if
+	tmpInputFilePathname = tmpFolderPath + "/" + getAntiCachingRandomNumberString + "_gigs_api_request.json"
+
+	Dim session As New NotesSession
+	Set st = session.Createstream()
+	Call st.Open(tmpInputFilePathname)
+	Call st.Writetext(jsonString)
+	Call st.Close()
+	Set st = Nothing
+
+	If doc.HasItem("GigsAPIJobUUID") And doc.GetItemValue("GigsAPIJobUUID")(0) <> "" And doc.GetItemValue("OperationType")(0) = "Update" Then
+		curlCommand = getGigSpotCURLCommandLineStr("Update Job")
+		'Replace %JOBID%
+		curlCommand=atReplaceSubstring(curlCommand, "%JOBID%", doc.GetItemValue("GigsAPIJobUUID")(0))
+		'For this we need to get status code from response'
+	ElseIf doc.HasItem("OperationType") And doc.GetItemValue("OperationType")(0) = "Remove" Then
+		curlCommand = getGigSpotCURLCommandLineStr("Delete Job")
+	Else
+		curlCommand = getGigSpotCURLCommandLineStr("Create Job")
+	End If
+	curlCommand=atReplaceSubstring(curlCommand, "%INPUTFILEPATH%", tmpInputFilePathname)
+	tmpOutputFilePathname = tmpFolderPath + "/" + getAntiCachingRandomNumberString + "_gigs_api_response.json"
+	MsgBox curlCommand
+	response = runCommandLineAndReturnResponse(curlCommand, 1800, tmpOutputFilePathname)
+	MsgBox "Response from Gigs API: " & response
+
+	Dim sFirstChar As String
+	Dim sLastChar As String
+	Dim isValidJson As Boolean
+
+	Dim uuid As String
+	Dim gigspotStatus As String
+
+    sFirstChar = Left(response, 1)
+	sLastChar = Right(response, 1)
+
+    If (sFirstChar = "[" And sLastChar = "]") Or (sFirstChar = "{" And sLastChar = "}") Then
+			isValidJson = True
+		Else
+			isValidJson = False
+		End If
+
+	'Parse response (its json format) and update document status'
+	if isValidJson Then
+
+	Dim JSONReaderObj As JSONReader
+	Dim jsonResponse As Variant
+	Dim jsonResponseObj As JSONObject
+	Set JSONReaderObj = New JSONReader
+
+	If Not IsEmpty(response) Then	
+		Set jsonResponseObj = JSONReaderObj.Parse(response)
+		uuid = jsonResponseObj.mgetitemvalue("uuid")(0)
+		gigspotStatus = jsonResponseObj.mgetitemvalue("status")(0)
+		If uuid <> "" Then
+			doc.ReplaceItemValue "GigsAPIJobUUID", uuid
+			doc.ReplaceItemValue "ProcessStatus", "Completed"
+		End If
+		If gigspotStatus <> "" Then
+			doc.ReplaceItemValue "GigsAPIStatusDetail", gigspotStatus
+			doc.ReplaceItemValue "ProcessStatus", "Failed"
+		End If	
+	End If
+
+	Else
+	' If no json then response is status code. For Update Job we get 200 for success
+	' For Update Job we get 200 for success
+	If response = "200" Then
+			doc.ReplaceItemValue "ProcessStatus", "Completed"
+		'For Delete Job we get 201 for success
+	ElseIf response = "201" Then
+			doc.ReplaceItemValue "ProcessStatus", "Completed"
+	Else
+			doc.ReplaceItemValue "ProcessStatus", "Failed"
+	End If
+	End If
+	'Update ProcessStatus'
+	
+	Call doc.Save(True, False)
+	Exit Function
+e:
+
+	MsgBox "Error in ProcessDocForGigsAPI: " & Error & " Line: " & Erl
+	ProcessDocForGigsAPI = False
+End Function
+	
+
+
+	Function getGigSpotCURLCommandLineStr(requestType As String)
+		Select Case requestType
+			Case "Create Job":
+				getGigSpotCURLCommandLineStr = |curl -X POST -H "Content-Type: application/json" -H "X-Velocity-AccessCode: dDPeRzVnbCNdi6rK84SgS834PhszbPnM" -d @%INPUTFILEPATH% https://nimapistage.gigspot.com/api/v2/command/GigRecruiterPostJobRequests|
+			Case "Update Job":
+				getGigSpotCURLCommandLineStr = |curl -w "%{http_code}" -X PATCH -H "Content-Type: application/json" -H "X-Velocity-AccessCode: dDPeRzVnbCNdi6rK84SgS834PhszbPnM" -d @%INPUTFILEPATH% https://nimapistage.gigspot.com/api/v2/command/GigRecruiterPostJobRequests/%JOBID%|
+			Case "Delete Job":
+				getGigSpotCURLCommandLineStr = |curl -w "%{http_code}" -X POST -H "Content-Type: application/json" -H "X-Velocity-AccessCode: dDPeRzVnbCNdi6rK84SgS834PhszbPnM" -d @%INPUTFILEPATH% https://nimapistage.gigspot.com/api/v2/command/GigRecruiterRemoveJobRequests|
+			Case Else
+				getGigSpotCURLCommandLineStr = ""
+		End Select
+	End Function
